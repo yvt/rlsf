@@ -66,6 +66,9 @@ use crate::{
 /// The allocation granularity ([`GRANULARITY`]) is `size_of::<usize>() * 4`
 /// bytes, which is the minimum size of a free block.
 ///
+/// Blocks smaller than `GRANULARITY * SLLEN` use one list per size in the
+/// first row. Larger blocks retain their logarithmic row indices.
+///
 /// The maximum block size is `(GRANULARITY << FLLEN) - GRANULARITY`.
 #[derive(Debug)]
 pub struct Tlsf<'pool, FLBitmap, SLBitmap, const FLLEN: usize, const SLLEN: usize> {
@@ -264,11 +267,26 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
         panic!("`SLLEN` is not power of two")
     };
 
+    const SMALL_BLOCK_LIMIT: usize = GRANULARITY * SLLEN;
+
+    // Below this limit every aligned size has its own list, so the floor
+    // and ceiling mappings coincide. A small FLLEN can still limit capacity.
+    #[inline]
+    fn map_small(size: usize) -> Option<(usize, usize)> {
+        if FLLEN < Self::SLI as usize && Self::MAX_POOL_SIZE.map_or(false, |limit| size >= limit) {
+            return None;
+        }
+        Some((0, size / GRANULARITY - 1))
+    }
+
     /// Find the free block list to store a free block of the specified size.
     #[inline]
     fn map_floor(size: usize) -> Option<(usize, usize)> {
         debug_assert!(size >= GRANULARITY);
         debug_assert!(size % GRANULARITY == 0);
+        if size < Self::SMALL_BLOCK_LIMIT {
+            return Self::map_small(size);
+        }
         let fl = usize::BITS - GRANULARITY_LOG2 - 1 - size.leading_zeros();
 
         // The shift amount can be negative, and rotation lets us handle both
@@ -293,6 +311,9 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
     fn map_ceil(size: usize) -> Option<(usize, usize)> {
         debug_assert!(size >= GRANULARITY);
         debug_assert!(size % GRANULARITY == 0);
+        if size < Self::SMALL_BLOCK_LIMIT {
+            return Self::map_small(size);
+        }
         let mut fl = usize::BITS - GRANULARITY_LOG2 - 1 - size.leading_zeros();
 
         // The shift amount can be negative, and rotation lets us handle both
