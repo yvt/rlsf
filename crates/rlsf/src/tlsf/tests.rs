@@ -7,6 +7,146 @@ use crate::{tests::ShadowAllocator, utils::nonnull_slice_from_raw_parts};
 #[repr(align(64))]
 struct Align<T>(T);
 
+#[test]
+fn small_blocks_use_exact_size_lists() {
+    type Heap = Tlsf<'static, u32, u32, 28, 32>;
+    for i in 1..32 {
+        let size = i * GRANULARITY;
+        assert_eq!(Heap::map_floor(size), Some((0, i - 1)));
+        assert_eq!(Heap::map_ceil(size), Some((0, i - 1)));
+        assert_eq!(Heap::map_ceil_and_unmap(size), Some(size));
+    }
+    assert_eq!(Heap::map_floor(32 * GRANULARITY), Some((5, 0)));
+    assert_eq!(Heap::map_ceil(32 * GRANULARITY), Some((5, 0)));
+}
+
+#[test]
+fn small_blocks_respect_the_pool_size_limit() {
+    type Heap = Tlsf<'static, u8, u8, 2, 8>;
+    assert_eq!(Heap::map_floor(3 * GRANULARITY), Some((0, 2)));
+    assert_eq!(Heap::map_ceil(3 * GRANULARITY), Some((0, 2)));
+    assert_eq!(Heap::map_floor(4 * GRANULARITY), None);
+    assert_eq!(Heap::map_ceil(4 * GRANULARITY), None);
+}
+
+#[test]
+fn split_and_merge_across_small_block_limit() {
+    // The initial free block spans eight granules after reserving the sentinel.
+    let mut pool = Align([MaybeUninit::uninit(); 9 * GRANULARITY]);
+    let mut tlsf = Tlsf::<u8, u8, 8, 8>::new();
+    tlsf.insert_free_block(&mut pool.0);
+    let layout = Layout::from_size_align(1, 1).unwrap();
+    let ptr = tlsf.allocate(layout).unwrap();
+    assert_eq!((tlsf.fl_bitmap, tlsf.sl_bitmap[0]), (1, 1 << 6));
+    assert!(tlsf.first_free[3][0].is_none());
+    unsafe { tlsf.deallocate(ptr, layout.align()) };
+    assert_eq!((tlsf.fl_bitmap, tlsf.sl_bitmap[3]), (1 << 3, 1));
+    assert!(tlsf.first_free[0][6].is_none());
+}
+
+#[test]
+fn nonempty_list_keeps_its_bitmap_bits() {
+    // Each pool holds one minimum-sized free block and a sentinel.
+    let mut a = Align([MaybeUninit::uninit(); 2 * GRANULARITY]);
+    let mut b = Align([MaybeUninit::uninit(); 2 * GRANULARITY]);
+    let mut tlsf = Tlsf::<u8, u8, 8, 8>::new();
+    tlsf.insert_free_block(&mut a.0);
+    tlsf.insert_free_block(&mut b.0);
+    let layout = Layout::from_size_align(1, 1).unwrap();
+    let first = tlsf.allocate(layout).unwrap();
+    assert_eq!((tlsf.fl_bitmap, tlsf.sl_bitmap[0]), (1, 1));
+    let second = tlsf.allocate(layout).unwrap();
+    assert_ne!(first, second);
+    assert_eq!((tlsf.fl_bitmap, tlsf.sl_bitmap[0]), (0, 0));
+
+    unsafe {
+        tlsf.deallocate(first, layout.align());
+        tlsf.deallocate(second, layout.align());
+    }
+    assert_eq!((tlsf.fl_bitmap, tlsf.sl_bitmap[0]), (1, 1));
+}
+
+#[test]
+fn same_list_shortcut_respects_size_class_boundaries() {
+    type Heap = Tlsf<'static, u8, u8, 8, 8>;
+    assert!(Heap::can_keep_list(31 * GRANULARITY, 30 * GRANULARITY));
+    for i in 1..256 {
+        let size = i * GRANULARITY;
+        assert!(!Heap::can_keep_list(size, 0));
+        for j in 1..i {
+            let rest = j * GRANULARITY;
+            if Heap::can_keep_list(size, rest) {
+                assert_eq!(Heap::map_floor(size), Heap::map_floor(rest));
+            }
+        }
+    }
+}
+
+#[test]
+fn same_list_split_and_merge_preserve_links() {
+    // After reserving the sentinel, both 31 and 30 granules map to (4, 7).
+    let mut a = Align([MaybeUninit::uninit(); 32 * GRANULARITY]);
+    let mut b = Align([MaybeUninit::uninit(); 32 * GRANULARITY]);
+    let mut tlsf = Tlsf::<u8, u8, 8, 8>::new();
+    tlsf.insert_free_block(&mut a.0);
+    let last = tlsf.first_free[4][7].unwrap();
+    tlsf.insert_free_block(&mut b.0);
+    let head = tlsf.first_free[4][7].unwrap();
+    let layout = Layout::from_size_align(1, 1).unwrap();
+    let ptr = tlsf.allocate(layout).unwrap();
+    let tail = tlsf.first_free[4][7].unwrap();
+    unsafe {
+        assert_eq!(tail.as_ptr(), head.as_ptr().add(1));
+        assert_eq!(tail.as_ref().next_free, Some(last));
+        assert_eq!(last.as_ref().prev_free, Some(tail));
+        let sentinel = BlockHdr::next_phys_block(tail.as_ptr().cast());
+        assert_eq!(sentinel.as_ref().prev_phys_block, Some(tail.cast()));
+        tlsf.deallocate(ptr, layout.align());
+        assert_eq!(tlsf.first_free[4][7], Some(head));
+        assert_eq!(head.as_ref().next_free, Some(last));
+        assert_eq!(last.as_ref().prev_free, Some(head));
+        assert_eq!(sentinel.as_ref().prev_phys_block, Some(head.cast()));
+    }
+}
+
+#[test]
+fn same_list_merge_with_non_head_goes_to_front() {
+    let mut a = Align([MaybeUninit::uninit(); 32 * GRANULARITY]);
+    let mut b = Align([MaybeUninit::uninit(); 32 * GRANULARITY]);
+    let mut tlsf = Tlsf::<u8, u8, 8, 8>::new();
+    tlsf.insert_free_block(&mut a.0);
+    let original = tlsf.first_free[4][7].unwrap();
+    let layout = Layout::from_size_align(1, 1).unwrap();
+    let ptr = tlsf.allocate(layout).unwrap();
+    // The split remainder is no longer the head when we free the allocation.
+    tlsf.insert_free_block(&mut b.0);
+    let other = tlsf.first_free[4][7].unwrap();
+    unsafe {
+        tlsf.deallocate(ptr, layout.align());
+        assert_eq!(tlsf.first_free[4][7], Some(original));
+        assert_eq!(original.as_ref().next_free, Some(other));
+        assert_eq!(other.as_ref().prev_free, Some(original));
+        assert_eq!(other.as_ref().next_free, None);
+    }
+}
+
+#[test]
+fn same_list_merge_must_not_skip_a_free_left_neighbor() {
+    let mut pool = Align([MaybeUninit::uninit(); 64 * GRANULARITY]);
+    let mut tlsf = Tlsf::<u8, u8, 8, 8>::new();
+    tlsf.insert_free_block(&mut pool.0);
+    let layout = Layout::from_size_align(1, 1).unwrap();
+    let left = tlsf.allocate(layout).unwrap();
+    let middle = tlsf.allocate(layout).unwrap();
+    unsafe {
+        tlsf.deallocate(left, layout.align());
+        tlsf.deallocate(middle, layout.align());
+    }
+    let head = tlsf.first_free[5][7].unwrap();
+    assert_eq!(unsafe { head.as_ref().common.size }, 63 * GRANULARITY);
+    assert_eq!(tlsf.fl_bitmap, 1 << 5);
+}
+
 /// Dump the output of `iter_blocks` in a separate module so that it can be
 /// filtered separately with `env_logger`
 mod blocks_checker {

@@ -66,6 +66,9 @@ use crate::{
 /// The allocation granularity ([`GRANULARITY`]) is `size_of::<usize>() * 4`
 /// bytes, which is the minimum size of a free block.
 ///
+/// Blocks smaller than `GRANULARITY * SLLEN` use one list per size in the
+/// first row. Larger blocks retain their logarithmic row indices.
+///
 /// The maximum block size is `(GRANULARITY << FLLEN) - GRANULARITY`.
 #[derive(Debug)]
 pub struct Tlsf<'pool, FLBitmap, SLBitmap, const FLLEN: usize, const SLLEN: usize> {
@@ -264,11 +267,26 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
         panic!("`SLLEN` is not power of two")
     };
 
+    const SMALL_BLOCK_LIMIT: usize = GRANULARITY * SLLEN;
+
+    // Below this limit every aligned size has its own list, so the floor
+    // and ceiling mappings coincide. A small FLLEN can still limit capacity.
+    #[inline]
+    fn map_small(size: usize) -> Option<(usize, usize)> {
+        if FLLEN < Self::SLI as usize && Self::MAX_POOL_SIZE.map_or(false, |limit| size >= limit) {
+            return None;
+        }
+        Some((0, size / GRANULARITY - 1))
+    }
+
     /// Find the free block list to store a free block of the specified size.
     #[inline]
     fn map_floor(size: usize) -> Option<(usize, usize)> {
         debug_assert!(size >= GRANULARITY);
         debug_assert!(size % GRANULARITY == 0);
+        if size < Self::SMALL_BLOCK_LIMIT {
+            return Self::map_small(size);
+        }
         let fl = usize::BITS - GRANULARITY_LOG2 - 1 - size.leading_zeros();
 
         // The shift amount can be negative, and rotation lets us handle both
@@ -293,6 +311,9 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
     fn map_ceil(size: usize) -> Option<(usize, usize)> {
         debug_assert!(size >= GRANULARITY);
         debug_assert!(size % GRANULARITY == 0);
+        if size < Self::SMALL_BLOCK_LIMIT {
+            return Self::map_small(size);
+        }
         let mut fl = usize::BITS - GRANULARITY_LOG2 - 1 - size.leading_zeros();
 
         // The shift amount can be negative, and rotation lets us handle both
@@ -357,6 +378,41 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
         Some(list_min_size)
     }
 
+    /// Sufficient (but not necessary) for two sizes to map to the same list.
+    /// The highest set bit and the following SLI bits must agree. If the XOR
+    /// fits below those bits, splitting or merging cannot change the list.
+    #[inline]
+    fn can_keep_list(larger: usize, smaller: usize) -> bool {
+        (larger ^ smaller) <= (larger >> (Self::SLI + 1))
+    }
+
+    /// Replace a free list head without making the list temporarily empty.
+    ///
+    /// # Safety
+    ///
+    /// `head` must point to the list entry for the old block. `new_head` must
+    /// have space for a free block in the same list, ending at `next_phys`.
+    /// Both blocks and their list links must be exclusively owned by the pool.
+    #[inline]
+    unsafe fn replace_free_list_head(
+        head: &mut Option<NonNull<FreeBlockHdr>>,
+        new_head: NonNull<FreeBlockHdr>,
+        common: BlockHdr,
+        mut next_phys: NonNull<BlockHdr>,
+    ) {
+        let old_head = head.replace(new_head).unwrap();
+        let next_free = old_head.as_ref().next_free;
+        new_head.as_ptr().write(FreeBlockHdr {
+            common,
+            next_free,
+            prev_free: None,
+        });
+        if let Some(mut next) = next_free {
+            next.as_mut().prev_free = Some(new_head);
+        }
+        next_phys.as_mut().prev_phys_block = Some(new_head.cast());
+    }
+
     /// Insert the specified free block to the corresponding free block list.
     ///
     /// Updates `FreeBlockHdr::{prev_free, next_free}`.
@@ -381,6 +437,8 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
         *nn_field!(block, prev_free) = None;
         if let Some(mut next_free) = next_free {
             next_free.as_mut().prev_free = Some(block);
+            // A nonempty list already has both bitmap bits set.
+            return;
         }
 
         self.fl_bitmap.set_bit(fl as u32);
@@ -802,6 +860,26 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
 
             debug_assert!(size >= search_size);
 
+            // Without padding, search_size is the exact size of the used block.
+            let rest = size - search_size;
+            if layout.align() <= GRANULARITY / 2 && Self::can_keep_list(size, rest) {
+                debug_assert_eq!(Self::map_floor(rest), Some((fl, sl)));
+                let start = block.cast::<u8>().as_ptr();
+                let tail = NonNull::new_unchecked(start.add(search_size)).cast();
+                Self::replace_free_list_head(
+                    first_free,
+                    tail,
+                    BlockHdr {
+                        size: rest,
+                        prev_phys_block: Some(block.cast()),
+                    },
+                    next_phys_block,
+                );
+                (*block.as_ptr()).common.size = search_size | SIZE_USED;
+                let ptr = start.add(mem::size_of::<UsedBlockHdr>());
+                return Some(NonNull::new_unchecked(ptr));
+            }
+
             // Unlink the free block. We are not using `unlink_free_block` because
             // we already know `(fl, sl)` and that `block.prev_free` is `None`.
             *first_free = block.as_ref().next_free;
@@ -1054,6 +1132,28 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
             // Safety: `next_phys_block` is a free block and therefore is not a
             // sentinel block
             new_next_phys_block = BlockHdr::next_phys_block(next_phys_block.as_ptr());
+
+            // Reverse a same-list split at the start of a pool. Only replace a
+            // head so that the merged block still goes to the front of the list.
+            let right = next_phys_block.cast::<FreeBlockHdr>();
+            if block.as_ref().prev_phys_block.is_none()
+                && Self::can_keep_list(size, next_phys_block_size)
+                && right.as_ref().prev_free.is_none()
+            {
+                let (fl, sl) = Self::map_floor(size).unwrap();
+                debug_assert_eq!(Self::map_floor(next_phys_block_size), Some((fl, sl)));
+                debug_assert_eq!(self.first_free[fl][sl], Some(right));
+                Self::replace_free_list_head(
+                    &mut self.first_free[fl][sl],
+                    block.cast(),
+                    BlockHdr {
+                        size,
+                        prev_phys_block: None,
+                    },
+                    new_next_phys_block,
+                );
+                return;
+            }
 
             // Unlink `next_phys_block`.
             self.unlink_free_block(next_phys_block.cast(), next_phys_block_size);
