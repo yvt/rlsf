@@ -7,6 +7,28 @@ use crate::{tests::ShadowAllocator, utils::nonnull_slice_from_raw_parts};
 #[repr(align(64))]
 struct Align<T>(T);
 
+#[test]
+fn nonempty_list_keeps_its_bitmap_bits() {
+    // Each pool holds one minimum-sized free block and a sentinel.
+    let mut a = Align([MaybeUninit::uninit(); 2 * GRANULARITY]);
+    let mut b = Align([MaybeUninit::uninit(); 2 * GRANULARITY]);
+    let mut tlsf = Tlsf::<u8, u8, 8, 8>::new();
+    tlsf.insert_free_block(&mut a.0);
+    tlsf.insert_free_block(&mut b.0);
+    let layout = Layout::from_size_align(1, 1).unwrap();
+    let first = tlsf.allocate(layout).unwrap();
+    assert_eq!((tlsf.fl_bitmap, tlsf.sl_bitmap[0]), (1, 1));
+    let second = tlsf.allocate(layout).unwrap();
+    assert_ne!(first, second);
+    assert_eq!((tlsf.fl_bitmap, tlsf.sl_bitmap[0]), (0, 0));
+
+    unsafe {
+        tlsf.deallocate(first, layout.align());
+        tlsf.deallocate(second, layout.align());
+    }
+    assert_eq!((tlsf.fl_bitmap, tlsf.sl_bitmap[0]), (1, 1));
+}
+
 /// Dump the output of `iter_blocks` in a separate module so that it can be
 /// filtered separately with `env_logger`
 mod blocks_checker {
